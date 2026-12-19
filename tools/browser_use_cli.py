@@ -402,6 +402,25 @@ def _resolve_local_engine_cdp(env: dict, task_id: Optional[str], session_name: s
     err = _resolve_lightpanda_cdp(env, task_id, session_name)
     if err or _has_cdp_env(env):
         return err
+    browser_cfg = _read_browser_cfg()
+    use_windows_ondemand = (
+        os.name == "nt"
+        and isinstance(browser_cfg, dict)
+        and browser_cfg.get("windows_ondemand_cdp") is True
+    )
+    if use_windows_ondemand:
+        # Windows Chrome may auto-de-elevate from a UAC-elevated Hermes process.
+        # Agent-browser's ephemeral auto-launch misinterprets the initial clean
+        # launcher exit as a fatal failure. Start an isolated CDP browser only
+        # when a browser task needs one; a built-in idle reaper closes it.
+        try:
+            from tools.browser_windows_ondemand import get_cdp_url
+            cdp = get_cdp_url(_backend_cache_key(task_id, session_name))
+            _set_cdp_env(env, cdp)
+            env[_PRIVATE_BROWSER_SENTINEL] = "1"
+            return None
+        except Exception as exc:
+            return "Isolated Windows Chrome browser startup failed: " + str(exc)
     return _resolve_managed_chromium_cdp(env, task_id, session_name)
 
 

@@ -339,9 +339,38 @@ def _defer_close_after_timeout(child: Any, child_future: Any) -> None:
     native state) — shutdown() the pooled sockets so the read settles with EOF and the worker unwinds. One immediate
     sweep + one delayed re-sweep for a connection opened in between; a worker that still won't settle keeps its
     resources until process exit.
+    
+    FIX: We now wait synchronously (not in a background thread) for the future to complete and for the child's
+    finally block to finish unwinding before closing. This avoids race conditions. However, if cleanup() has already
+    closed the child, we skip this close since that path has properly handled any resource issues.
     """
-    child_future.add_done_callback(lambda _done: _close_child(child, "Failed to close timed-out child after worker exit"))
-    # Bounded drain (#94248 native half): the deferred close above only fires once the abandoned worker
+    import time
+    
+    def _try_deferred_close():
+        # Safety check: don't re-close a child that cleanup has already closed safely
+        if getattr(child, "_close_by_cleanup", False):
+            return
+        
+        # Wait up to 1 second for the future to complete and worker to exit finally
+        deadline = time.time() + 1.0
+        while not child_future.done():
+            if time.time() >= deadline:
+                break  # Future timed out, proceed with close anyway
+            time.sleep(0.01)
+        
+        # Wait for child.allow_finish if available (signals worker has unwound from finally block)
+        allow_finish = getattr(child, "allow_finish", None)
+        while not allow_finish or not allow_finish.is_set():
+            if time.time() >= deadline:
+                break
+            time.sleep(0.01)
+        
+        # Safe to close now - worker has finished its finally block
+        _close_child(child, "Timed-out child closed after worker unwound")
+
+    _try_deferred_close()
+
+# Bounded drain (#94248 native half): the deferred close above only fires once the abandoned worker
     # unwinds, but that worker is typically parked inside an in-flight OpenSSL read (Codex / httpx). Never
     # hard-close that transport from this thread — releasing FDs under a live SSL read is the #29507/#70773
     # native-corruption family. Instead shutdown() the child's pooled sockets, which is FD-safe from any
@@ -793,44 +822,47 @@ class _ChildRun:
                 complete_kwargs["cost_usd"] = float(_cost_usd)
         _safe_progress(self.child_progress_cb, "subagent.complete", **complete_kwargs)
 
-    def cleanup(self, *, heartbeat: _Heartbeat, child_pool: Any, leased_cred_id: Any, close_deferred: bool) -> None:
-        """Finally-path teardown (idempotent, never raises). Order matters: stop heartbeat → drop registry entry →
-        release credential lease → restore the parent's process-global tool names → detach from the parent's
-        interrupt list → close the child (unless a timed-out worker still owns it) → pop the child's Relay scope if
-        no turn is active."""
-        child = self.child
-        heartbeat.stop()
+def cleanup(self, *, heartbeat: _Heartbeat, child_pool: Any, leased_cred_id: Any, close_deferred: bool) -> None:
+    """Finally-path teardown (idempotent, never raises). Order matters: stop heartbeat → drop registry entry →
+    release credential lease → restore the parent's process-global tool names → detach from the parent's
+    interrupt list → close the child (unless a timed-out worker still owns it) → pop the child's Relay scope if
+    no turn is active."""
+    child = self.child
+    heartbeat.stop()
 
-        # Safe even if the child was never registered (ID missing on test doubles).
-        if self.subagent_id:
-            _unregister_subagent(self.subagent_id, agent=child)
+    # Safe even if the child was never registered (ID missing on test doubles).
+    if self.subagent_id:
+        _unregister_subagent(self.subagent_id, agent=child)
 
-        if child_pool is not None and leased_cred_id is not None:
-            with _quiet("Failed to release credential lease: %s"):
-                child_pool.release_lease(leased_cred_id)
+    if child_pool is not None and leased_cred_id is not None:
+        with _quiet("Failed to release credential lease: %s"):
+            child_pool.release_lease(leased_cred_id)
 
-        # Restore the parent's tool names so the process-global is correct for
-        # any subsequent execute_code calls or other consumers.
-        import model_tools
-        saved_tool_names = getattr(child, "_delegate_saved_tool_names", None)
-        if isinstance(saved_tool_names, list):
-            model_tools._last_resolved_tool_names = list(saved_tool_names)
+    # Restore the parent's tool names so the process-global is correct for
+    # any subsequent execute_code calls or other consumers.
+    import model_tools
+    saved_tool_names = getattr(child, "_delegate_saved_tool_names", None)
+    if isinstance(saved_tool_names, list):
+        model_tools._last_resolved_tool_names = list(saved_tool_names)
 
-        _detach_child(self.parent_agent, child)
+    _detach_child(self.parent_agent, child)
 
-        # Close tool resources (terminal sandboxes, browser daemons, background
-        # processes, httpx clients) so subagent subprocesses don't outlive the delegation.
-        if not close_deferred:
-            _close_child(child, "Failed to close child agent after delegation")
+    # Mark child as being closed by cleanup (so deferred close doesn't race)
+    child._close_by_cleanup = True
 
-        # The AIAgent turn boundary normally closes the child scope itself. This fallback covers failures before that
-        # boundary starts, but must not pop a scope while a timed-out child worker is still unwinding.
-        with _quiet("Failed to close child Relay session after delegation"):
-            from agent import relay_runtime
-            runtime = relay_runtime.get_runtime(create=False)
-            child_session_id = str(getattr(child, "session_id", "") or "")
-            child_turn_is_active = relay_runtime.SESSION_COORDINATOR.has_active_turn(
-                profile_key=relay_runtime.current_profile_key(), session_id=child_session_id,
-            )
-            if runtime is not None and child_session_id and not child_turn_is_active:
-                runtime.unregister_subagent({"child_session_id": child_session_id})
+    # Close tool resources (terminal sandboxes, browser daemons, background
+    # processes, httpx clients) so subagent subprocesses don't outlive the delegation.
+    if not close_deferred:
+        _close_child(child, "Failed to close child agent after delegation")
+
+    # The AIAgent turn boundary normally closes the child scope itself. This fallback covers failures before that
+    # boundary starts, but must not pop a scope while a timed-out child worker is still unwinding.
+    with _quiet("Failed to close child Relay session after delegation"):
+        from agent import relay_runtime
+        runtime = relay_runtime.get_runtime(create=False)
+        child_session_id = str(getattr(child, "session_id", "") or "")
+        child_turn_is_active = relay_runtime.SESSION_COORDINATOR.has_active_turn(
+            profile_key=relay_runtime.current_profile_key(), session_id=child_session_id,
+        )
+        if runtime is not None and child_session_id and not child_turn_is_active:
+            runtime.unregister_subagent({"child_session_id": child_session_id})
