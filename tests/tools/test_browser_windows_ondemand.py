@@ -13,8 +13,11 @@ from types import SimpleNamespace
 import psutil
 import pytest
 
+from tools import browser_supervisor
+from tools import browser_tool_cdp as bt_cdp
 from tools import browser_tool_cloud as bt_cloud
 from tools import browser_windows_ondemand as ondemand
+from tools.browser_tool_lifecycle import cleanup_all_browsers, cleanup_browser
 
 # A Chrome launched from a thread with this name does not answer CDP until the
 # test releases it.
@@ -67,6 +70,34 @@ class _Browsers:
         return sorted(self.temp_root.glob("hermes-browser-ondemand-*"))
 
 
+class _FakeRegistry:
+    """SUPERVISOR_REGISTRY stand-in: no WebSocket, records attach and stop in order."""
+
+    def __init__(self, events):
+        self.by_task = {}
+        self.events = events
+
+    def get_or_start(self, task_id, cdp_url, **_kwargs):
+        self.by_task[task_id] = SimpleNamespace(cdp_url=cdp_url)
+        self.events.append(("attach", task_id))
+
+    def get(self, task_id):
+        return self.by_task.get(task_id)
+
+    def stop(self, task_id):
+        if self.by_task.pop(task_id, None) is not None:
+            self.events.append(("stop", task_id))
+
+    def stop_all(self):
+        for task_id in list(self.by_task):
+            self.stop(task_id)
+
+
+def _ws(url):
+    """The resolved WebSocket form a supervisor holds for an http:// endpoint."""
+    return url.replace("http://", "ws://") + "/devtools/browser/test"
+
+
 @pytest.fixture
 def browsers(monkeypatch, tmp_path):
     home = tmp_path / "home"
@@ -76,6 +107,9 @@ def browsers(monkeypatch, tmp_path):
     temp_root = tmp_path / "temp"
     temp_root.mkdir()
     fake = _Browsers(temp_root)
+    fake.events = []
+    fake.registry = _FakeRegistry(fake.events)
+    monkeypatch.setattr(browser_supervisor, "SUPERVISOR_REGISTRY", fake.registry)
     monkeypatch.setattr(Path, "home", lambda: home)
     monkeypatch.setattr(ondemand.tempfile, "tempdir", str(temp_root))
     monkeypatch.setattr(ondemand.subprocess, "Popen", fake.popen)
@@ -197,6 +231,70 @@ def test_reaper_skips_a_browser_in_use_until_it_is_released(browsers):
 
     assert [name for name, _entry in reaped] == ["task"]
     assert browsers.folders() == []
+
+
+def test_failed_probe_never_closes_a_browser_another_call_is_using(browsers, monkeypatch):
+    url = ondemand.get_cdp_url("task")  # a running browser_exec still holds this use
+    answers = iter([False, False, True])  # busy: misses two probes, then answers
+    monkeypatch.setattr(ondemand, "_responds", lambda _url, timeout=None: next(answers, True))
+
+    assert ondemand.get_cdp_url("task") == url
+
+    monkeypatch.setattr(ondemand, "_responds", lambda _url, timeout=None: False)  # stops answering
+    monkeypatch.setattr(ondemand, "START_TIMEOUT_SEC", 0.3)
+    with pytest.raises(RuntimeError, match="in use by another call"):
+        ondemand.get_cdp_url("task")
+
+    assert ondemand.SESSIONS["task"]["url"] == url
+    assert len(browsers.launched) == 1
+    assert len(browsers.folders()) == 1  # never closed
+
+
+def test_cleanup_browser_closes_the_tasks_ondemand_chrome_unless_in_use(browsers):
+    for task_id in ("task-1", "task-2"):
+        ondemand.release(task_id, ondemand.get_cdp_url(task_id))
+    ondemand.get_cdp_url("task-3")  # a browser_exec still running
+
+    for task_id in ("task-1", "task-3"):
+        cleanup_browser(task_id)
+
+    assert sorted(ondemand.SESSIONS) == ["task-2", "task-3"]
+    assert len(browsers.folders()) == 2
+
+
+def test_cleanup_all_browsers_closes_every_ondemand_chrome_not_in_use(browsers):
+    ondemand.release("idle-task", ondemand.get_cdp_url("idle-task"))
+    ondemand.get_cdp_url("busy-task")
+
+    cleanup_all_browsers()
+
+    assert list(ondemand.SESSIONS) == ["busy-task"]
+    assert len(browsers.folders()) == 1
+
+
+def test_reaper_stops_each_browsers_supervisor_first_and_survives_a_failed_close(browsers, monkeypatch):
+    url_a = ondemand.get_cdp_url("task-a", supervisor_task="sup-a")
+    url_b = ondemand.get_cdp_url("task-b", supervisor_task="sup-b")
+    ondemand.release("task-a", url_a)
+    ondemand.release("task-b", url_b)
+    browsers.registry.get_or_start("sup-a", _ws(url_a))  # still on task-a's browser
+    browsers.registry.get_or_start("sup-b", "ws://127.0.0.1:9/devtools/browser/other")  # moved on since
+    browsers.events.clear()
+    real_close = ondemand._close
+
+    def close(entry):
+        browsers.events.append(("close", entry["url"]))
+        if entry["url"] == url_a:
+            raise RuntimeError("process scan failed")
+        real_close(entry)
+
+    monkeypatch.setattr(ondemand, "_close", close)
+
+    ondemand._reap_once(time.monotonic() + LATER)
+
+    assert browsers.events == [("stop", "sup-a"), ("close", url_a), ("close", url_b)]
+    assert ondemand.SESSIONS == {}
+    assert browsers.registry.get("sup-b") is not None
 
 
 def test_idle_timeout_is_the_configured_browser_inactivity_timeout(monkeypatch, tmp_path):
@@ -336,7 +434,7 @@ def test_browser_exec_holds_its_ondemand_browser_until_the_cli_is_done(browsers,
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text("browser:\n  windows_ondemand_cdp: true\n", encoding="utf-8")
     monkeypatch.setattr(bt_cloud, "_get_cloud_provider", lambda: None)
-    monkeypatch.setattr(bu_cli, "_attach_vault_supervisor", lambda _env, _task_id: None)
+    monkeypatch.setattr(bt_cdp, "_resolve_cdp_override", _ws)  # no /json/version fetch
     monkeypatch.setattr(bu_cli, "_find_cli", lambda: ["browser-use"])
     seen = {}
 
@@ -353,7 +451,10 @@ def test_browser_exec_holds_its_ondemand_browser_until_the_cli_is_done(browsers,
     assert seen["idle_while_running"] == []
     assert seen["env"]["BU_CDP_URL"].startswith("http://127.0.0.1:")
     assert not [key for key in seen["env"] if key.startswith("_HERMES_BU_")]
-    reaped = ondemand._reap_idle(time.monotonic() + LATER, 120)
-    for _name, entry in reaped:
-        ondemand._close(entry)
-    assert [name for name, _entry in reaped] == ["task-1"]
+    assert browsers.events == [("attach", "task-1")]
+
+    ondemand._reap_once(time.monotonic() + LATER)  # idle now: the CLI call is done
+
+    assert browsers.events == [("attach", "task-1"), ("stop", "task-1")]
+    assert ondemand.SESSIONS == {}
+    assert browsers.folders() == []

@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 import urllib.request
 
 LOG = logging.getLogger(__name__)
@@ -20,8 +21,9 @@ LOG = logging.getLogger(__name__)
 LOCK = threading.RLock()
 # Backend cache key -> {"done": Event set once the start finished, "url": CDP
 # endpoint once ready, "profile": user-data-dir, "error": a failed start's
-# exception, "uses": calls still using the browser, "last_use": monotonic
-# time}. An entry without "url" is still starting.
+# exception, "uses": calls still using the browser, "supervisors": task ids of
+# the CDP supervisors attached to it, "last_use": monotonic time}. An entry
+# without "url" is still starting.
 SESSIONS = {}
 REAPER_STARTED = False
 START_TIMEOUT_SEC = 13.0
@@ -101,6 +103,37 @@ def _close(info):
         shutil.rmtree(info["profile"].parent, ignore_errors=True)
 
 
+def _same_endpoint(a, b):
+    """Same host and port: a supervisor holds the resolved ws:// form of our http:// endpoint."""
+    try:
+        a, b = urlsplit(a or ""), urlsplit(b or "")
+        return a.port is not None and (a.hostname, a.port) == (b.hostname, b.port)
+    except ValueError:
+        return False
+
+
+def _stop_supervisors(entry):
+    """Stop the CDP supervisors browser_exec attached to this browser, the way
+    browser_tool's cleanup does, before Chrome goes away. A supervisor its task
+    has since attached to another browser keeps running."""
+    if not entry.get("supervisors"):
+        return
+    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    for task_id in sorted(entry["supervisors"]):
+        supervisor = SUPERVISOR_REGISTRY.get(task_id)
+        if supervisor is not None and _same_endpoint(supervisor.cdp_url, entry["url"]):
+            SUPERVISOR_REGISTRY.stop(task_id)
+
+
+def _end(name, entry):
+    """Stop the browser's supervisors, then close it. Best effort; never raises."""
+    for step in (_stop_supervisors, _close):
+        try:
+            step(entry)
+        except Exception:
+            LOG.warning("Isolated Chrome cleanup (%s) failed for %s", step.__name__, name, exc_info=True)
+
+
 def _idle_timeout():
     """browser.inactivity_timeout, through the browser tool's own resolver."""
     from tools.browser_tool import _get_session_inactivity_timeout
@@ -116,27 +149,44 @@ def _reap_idle(now, idle_sec):
         return [(k, SESSIONS.pop(k)) for k in idle]
 
 
+def _reap_once(now):
+    """One idle sweep. A browser that fails to close never stops the rest."""
+    for name, entry in _reap_idle(now, _idle_timeout()):
+        LOG.info("Closing idle, isolated Hermes Chrome for %s", name)
+        _end(name, entry)
+
+
 def _reap():
     while True:
         time.sleep(20)
         try:
-            for name, entry in _reap_idle(time.monotonic(), _idle_timeout()):
-                LOG.info("Closing idle, isolated Hermes Chrome for %s", name)
-                _close(entry)
+            _reap_once(time.monotonic())
         except Exception:
-            LOG.debug("Isolated Chrome idle cleanup failed", exc_info=True)
+            LOG.debug("Isolated Chrome idle sweep failed", exc_info=True)
+
+
+def close_sessions(task_key=None):
+    """Close the on-demand Chrome for ``task_key``, or every one when it is None,
+    unless a call still uses it. Called by browser_tool's cleanup_browser() and
+    cleanup_all_browsers(); per-turn cleanup already skips those in headed mode."""
+    with LOCK:
+        keys = list(SESSIONS) if task_key is None else [task_key]
+        closing = [(k, SESSIONS.pop(k)) for k in keys
+                   if k in SESSIONS and SESSIONS[k]["url"] and not SESSIONS[k]["uses"]]
+    for name, entry in closing:
+        _end(name, entry)
 
 
 def _shutdown():
     with LOCK:
-        entries = list(SESSIONS.values())
+        entries = list(SESSIONS.items())
         SESSIONS.clear()
-    for item in entries:
+    for name, item in entries:
         # A start still in progress notices it was dropped at its next poll.
         # Wait for it, then close here: interpreter exit may stop its thread.
         item["done"].wait(timeout=5)
         if item["profile"] is not None:
-            _close(item)
+            _end(name, item)
 
 
 atexit.register(_shutdown)
@@ -145,6 +195,27 @@ atexit.register(_shutdown)
 def _registered(key, entry):
     with LOCK:
         return SESSIONS.get(key) is entry
+
+
+def _add_use(entry, supervisor_task):
+    """Count one more use of a ready entry (LOCK held)."""
+    entry["uses"] += 1
+    entry["last_use"] = time.monotonic()
+    if supervisor_task:
+        entry["supervisors"].add(supervisor_task)
+
+
+def _answers_within(url, budget, keep_waiting):
+    """Probe ``url`` until it answers (True), ``budget`` seconds pass or
+    keep_waiting() turns false. Each pause and each probe is capped by the time left."""
+    deadline = time.monotonic() + budget
+    while True:
+        time.sleep(max(0.0, min(POLL_SEC, deadline - time.monotonic())))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not keep_waiting():
+            return False
+        if _responds(url, timeout=min(PROBE_SEC, remaining)):
+            return True
 
 
 def _discard(folder, process):
@@ -162,7 +233,7 @@ def _discard(folder, process):
     shutil.rmtree(folder, ignore_errors=True)
 
 
-def _start(key, entry):
+def _start(key, entry, supervisor_task):
     """Launch and poll Chrome for an entry registered as starting, outside LOCK."""
     global REAPER_STARTED
     folder = process = None
@@ -192,25 +263,18 @@ def _start(key, entry):
         # Chrome auto-de-elevates on Windows. Its original launcher can exit 0
         # before the unelevated child binds a fixed loopback debugging port: don't trust poll().
         candidate = f"http://127.0.0.1:{port}"
-        deadline = time.monotonic() + START_TIMEOUT_SEC
-        while True:
-            time.sleep(max(0.0, min(POLL_SEC, deadline - time.monotonic())))
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise RuntimeError(
-                    f"Chrome CDP did not start within {START_TIMEOUT_SEC:g} seconds; "
-                    f"launcher exit={process.poll()}"
-                )
-            if _responds(candidate, timeout=min(PROBE_SEC, remaining)):
-                break
+        if not _answers_within(candidate, START_TIMEOUT_SEC, lambda: _registered(key, entry)):
             if not _registered(key, entry):
                 raise RuntimeError("Isolated Chrome start was cancelled")
+            raise RuntimeError(
+                f"Chrome CDP did not start within {START_TIMEOUT_SEC:g} seconds; "
+                f"launcher exit={process.poll()}"
+            )
         with LOCK:
             if SESSIONS.get(key) is not entry:
                 raise RuntimeError("Isolated Chrome start was cancelled")
             entry["url"] = candidate
-            entry["uses"] = 1
-            entry["last_use"] = time.monotonic()
+            _add_use(entry, supervisor_task)
             if not REAPER_STARTED:
                 threading.Thread(target=_reap, name="hermes-chrome-idle-cleaner",
                                  daemon=True).start()
@@ -229,12 +293,14 @@ def _start(key, entry):
     return candidate
 
 
-def get_cdp_url(task_key: str) -> str:
+def get_cdp_url(task_key: str, supervisor_task: str | None = None) -> str:
     """Return a working local CDP endpoint; launch Chrome only on demand.
 
     A second caller for the same task waits for the start already in progress;
     callers for other tasks never wait on it. Each returned endpoint counts as
-    one use until release(task_key, url): the idle reaper skips a browser in use.
+    one use until release(task_key, url), and no cleanup closes a browser in
+    use. ``supervisor_task`` is the task id of the CDP supervisor the caller
+    attaches to this browser; closing the browser stops it first.
     """
     key = task_key or "default"  # the backend cache key as given: distinct ids stay distinct
     while True:
@@ -243,7 +309,7 @@ def get_cdp_url(task_key: str) -> str:
             if entry is None:
                 entry = SESSIONS[key] = {"done": threading.Event(), "url": None,
                                          "profile": None, "error": None, "uses": 0,
-                                         "last_use": time.monotonic()}
+                                         "supervisors": set(), "last_use": time.monotonic()}
                 break
         if not entry["done"].is_set():
             entry["done"].wait()
@@ -252,18 +318,31 @@ def get_cdp_url(task_key: str) -> str:
                     f"Isolated Chrome start for task {key} failed: {entry['error']}"
                 ) from entry["error"]
             continue
-        if _responds(entry["url"]):
+        if not _responds(entry["url"]):
             with LOCK:
-                if SESSIONS.get(key) is entry:
-                    entry["uses"] += 1
-                    entry["last_use"] = time.monotonic()
-                    return entry["url"]
-            continue
+                registered = SESSIONS.get(key) is entry
+                in_use = registered and entry["uses"] > 0
+                if registered and not in_use:
+                    del SESSIONS[key]
+            if not registered:
+                continue
+            if not in_use:
+                _end(key, entry)  # not answering and no call uses it: replace it
+                continue
+            # A call still uses this browser, so it is never closed here. A busy
+            # Chrome gets the start budget to answer again; otherwise this call fails.
+            if not _answers_within(entry["url"], START_TIMEOUT_SEC, lambda: _registered(key, entry)):
+                if not _registered(key, entry):
+                    continue
+                raise RuntimeError(
+                    f"Isolated Chrome for task {key} is in use by another call and did not "
+                    f"answer within {START_TIMEOUT_SEC:g} seconds; try again"
+                )
         with LOCK:
-            stale = SESSIONS.pop(key) if SESSIONS.get(key) is entry else None
-        if stale is not None:
-            _close(stale)
-    return _start(key, entry)
+            if SESSIONS.get(key) is entry:
+                _add_use(entry, supervisor_task)
+                return entry["url"]
+    return _start(key, entry, supervisor_task)
 
 
 def release(task_key: str, url: str) -> None:

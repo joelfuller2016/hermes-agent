@@ -68,6 +68,13 @@ def _stop_all_lightpanda() -> None:
     stop_all_lightpanda()
 
 
+def _close_ondemand_chrome(task_id: Optional[str] = None) -> None:
+    """browser_exec's on-demand Windows Chrome is tracked outside ``_active_sessions``: close the
+    task's browser, or every one for ``None``, unless a call still uses it."""
+    from tools.browser_windows_ondemand import close_sessions
+    close_sessions(task_id)
+
+
 def _emergency_cleanup_all_sessions():
     """atexit: close this process's sessions, then sweep orphans left by crashed
     hermes processes — every clean exit reaps accumulated orphans, not only
@@ -560,6 +567,7 @@ def cleanup_browser(task_id: Optional[str] = None) -> None:
             session_keys.append(sidecar_key)
     for session_key in session_keys:
         _cleanup_single_browser_session(session_key)
+    _best_effort(f"On-demand Chrome cleanup for task {task_id}", lambda: _close_ondemand_chrome(task_id))
     _drop_last_active_binding(task_id)
 
 
@@ -680,6 +688,7 @@ def cleanup_all_browsers() -> None:
         task_ids = list(_bt._active_sessions.keys())
     for task_id in task_ids:
         cleanup_browser(task_id)
+    _best_effort("On-demand Chrome cleanup", _close_ondemand_chrome)
 
     try:  # tear down CDP supervisors so background threads exit
         from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]

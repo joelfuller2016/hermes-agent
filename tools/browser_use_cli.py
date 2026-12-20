@@ -419,7 +419,8 @@ def _resolve_local_engine_cdp(env: dict, task_id: Optional[str], session_name: s
         try:
             from tools.browser_windows_ondemand import get_cdp_url
             cache_key = _backend_cache_key(task_id, session_name)
-            cdp = get_cdp_url(cache_key)
+            # _attach_vault_supervisor keys its supervisor by this task id; closing the browser stops it.
+            cdp = get_cdp_url(cache_key, supervisor_task=task_id or "default")
             _set_cdp_env(env, cdp)
             env[_PRIVATE_BROWSER_SENTINEL] = "1"
             env[_ONDEMAND_USE_SENTINEL] = cache_key
