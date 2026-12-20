@@ -16,21 +16,34 @@ import time
 import urllib.request
 
 LOG = logging.getLogger(__name__)
+# Guards SESSIONS only: Chrome is never launched or polled while it is held.
 LOCK = threading.RLock()
+# key -> {"done": Event set once the start finished, "url": CDP endpoint once
+# ready, "profile": user-data-dir, "error": a failed start's exception,
+# "last_use": monotonic time}. An entry without "url" is still starting.
 SESSIONS = {}
 REAPER_STARTED = False
 IDLE_SEC = 300
+START_POLLS = 65
+POLL_SEC = 0.2
+
+
+def _version(folder_name):
+    """Numeric version of a chromium-1259 or chrome-131.0.6778.85 folder name."""
+    return tuple(int(n) for n in re.findall(r"\d+", folder_name.partition("-")[2]))
 
 
 def _binary():
+    """Newest build by version number: agent-browser first, then Playwright."""
     root = Path.home() / ".agent-browser" / "browsers"
     options = list(root.glob("chrome-*/chrome.exe")) if root.is_dir() else []
-    if not options:
-        root = Path.home() / "AppData" / "Local" / "ms-playwright"
-        options = list(root.glob("chromium-*/chrome-win64/chrome.exe"))
-    if not options:
-        raise RuntimeError("Chrome for Testing / Playwright Chromium is not installed")
-    return max(options, key=lambda p: p.parent.name)
+    if options:
+        return max(options, key=lambda p: _version(p.parent.name))
+    root = Path.home() / "AppData" / "Local" / "ms-playwright"
+    options = list(root.glob("chromium-*/chrome-win64/chrome.exe"))
+    if options:
+        return max(options, key=lambda p: _version(p.parent.parent.name))
+    raise RuntimeError("Chrome for Testing / Playwright Chromium is not installed")
 
 
 def _owner(profile):
@@ -81,14 +94,18 @@ def _close(info):
         shutil.rmtree(info["profile"].parent, ignore_errors=True)
 
 
+def _reap_idle(now):
+    """Pop and return idle sessions; a start still in progress is never idle."""
+    with LOCK:
+        idle = [k for k, e in SESSIONS.items()
+                if e["url"] and now - e["last_use"] >= IDLE_SEC]
+        return [(k, SESSIONS.pop(k)) for k in idle]
+
+
 def _reap():
     while True:
         time.sleep(20)
-        with LOCK:
-            now = time.monotonic()
-            old = [(k, SESSIONS.pop(k)) for k in list(SESSIONS)
-                   if now - SESSIONS[k]["last_use"] >= IDLE_SEC]
-        for name, entry in old:
+        for name, entry in _reap_idle(time.monotonic()):
             LOG.info("Closing idle, isolated Hermes Chrome for %s", name)
             _close(entry)
 
@@ -98,30 +115,52 @@ def _shutdown():
         entries = list(SESSIONS.values())
         SESSIONS.clear()
     for item in entries:
-        _close(item)
+        # A start still in progress notices it was dropped at its next poll.
+        # Wait for it, then close here: interpreter exit may stop its thread.
+        item["done"].wait(timeout=5)
+        if item["profile"] is not None:
+            _close(item)
 
 
 atexit.register(_shutdown)
 
 
-def get_cdp_url(task_key: str) -> str:
-    """Return a working local CDP endpoint; launch Chrome only on demand."""
-    global REAPER_STARTED
-    key = re.sub(r"[^A-Za-z0-9_-]", "_", task_key or "default")[:75]
+def _registered(key, entry):
     with LOCK:
-        previous = SESSIONS.get(key)
-        if previous and _responds(previous["url"]):
-            previous["last_use"] = time.monotonic()
-            return previous["url"]
-        if previous:
-            _close(previous)
-            del SESSIONS[key]
+        return SESSIONS.get(key) is entry
+
+
+def _discard(folder, process):
+    """After a failed start: stop its Chrome, remove its folder. Never raises."""
+    if process is not None:
+        try:
+            _close({"profile": folder / "profile"})
+        except Exception:
+            LOG.debug("Could not stop a failed isolated Chrome start", exc_info=True)
+        try:
+            if process.poll() is None:
+                process.kill()
+        except OSError:
+            pass
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def _start(key, entry):
+    """Launch and poll Chrome for an entry registered as starting, outside LOCK."""
+    global REAPER_STARTED
+    folder = process = None
+    try:
+        binary = _binary()  # before anything is created on disk
         folder = Path(tempfile.mkdtemp(prefix="hermes-browser-ondemand-"))
         profile = folder / "profile"
+        with LOCK:
+            entry["profile"] = profile  # lets shutdown clean up a start it drops
+            if SESSIONS.get(key) is not entry:
+                raise RuntimeError("Isolated Chrome start was cancelled")
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserved:
             reserved.bind(("127.0.0.1", 0))
             port = reserved.getsockname()[1]
-        cmd = [str(_binary()), "--headless=new",
+        cmd = [str(binary), "--headless=new",
                "--remote-debugging-address=127.0.0.1",
                "--remote-debugging-port=" + str(port), "--no-first-run",
                "--no-default-browser-check", "--user-data-dir=" + str(profile),
@@ -132,23 +171,71 @@ def get_cdp_url(task_key: str) -> str:
                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         # Chrome auto-de-elevates on Windows. Its original launcher can exit 0
         # before the unelevated child binds a fixed loopback debugging port: don't trust poll().
-        endpoint = None
         candidate = f"http://127.0.0.1:{port}"
-        for _ in range(65):
-            time.sleep(0.2)
+        for _ in range(START_POLLS):
+            time.sleep(POLL_SEC)
             if _responds(candidate):
-                endpoint = candidate
                 break
-        if not endpoint:
-            _close({"profile": profile})
+            if not _registered(key, entry):
+                raise RuntimeError("Isolated Chrome start was cancelled")
+        else:
             raise RuntimeError(
-                f"Chrome CDP did not start within 13 seconds; launcher exit={process.poll()}"
+                f"Chrome CDP did not start within {START_POLLS * POLL_SEC:g} seconds; "
+                f"launcher exit={process.poll()}"
             )
-        SESSIONS[key] = {"profile": profile, "url": endpoint,
-                         "last_use": time.monotonic()}
-        if not REAPER_STARTED:
-            threading.Thread(target=_reap, name="hermes-chrome-idle-cleaner",
-                             daemon=True).start()
-            REAPER_STARTED = True
-        LOG.info("On-demand isolated Hermes Chrome ready for task %s", key)
-        return endpoint
+        with LOCK:
+            if SESSIONS.get(key) is not entry:
+                raise RuntimeError("Isolated Chrome start was cancelled")
+            entry["url"] = candidate
+            entry["last_use"] = time.monotonic()
+            if not REAPER_STARTED:
+                threading.Thread(target=_reap, name="hermes-chrome-idle-cleaner",
+                                 daemon=True).start()
+                REAPER_STARTED = True
+    except BaseException as exc:
+        with LOCK:
+            if SESSIONS.get(key) is entry:
+                del SESSIONS[key]
+            entry["error"] = exc
+        entry["done"].set()  # waiters get the error now; cleanup can be slow
+        if folder is not None:
+            _discard(folder, process)
+        raise
+    entry["done"].set()
+    LOG.info("On-demand isolated Hermes Chrome ready for task %s", key)
+    return candidate
+
+
+def get_cdp_url(task_key: str) -> str:
+    """Return a working local CDP endpoint; launch Chrome only on demand.
+
+    A second caller for the same task waits for the start already in progress;
+    callers for other tasks never wait on it.
+    """
+    key = re.sub(r"[^A-Za-z0-9_-]", "_", task_key or "default")[:75]
+    while True:
+        with LOCK:
+            entry = SESSIONS.get(key)
+            if entry is None:
+                entry = SESSIONS[key] = {"done": threading.Event(), "url": None,
+                                         "profile": None, "error": None,
+                                         "last_use": time.monotonic()}
+                break
+        if not entry["done"].is_set():
+            entry["done"].wait()
+            if entry["error"] is not None:
+                raise RuntimeError(
+                    f"Isolated Chrome start for task {key} failed: {entry['error']}"
+                ) from entry["error"]
+            continue
+        if _responds(entry["url"]):
+            with LOCK:
+                if SESSIONS.get(key) is entry:
+                    entry["last_use"] = time.monotonic()
+                    return entry["url"]
+            continue
+        with LOCK:
+            stale = SESSIONS.pop(key) if SESSIONS.get(key) is entry else None
+        if stale is not None:
+            _close(stale)
+    return _start(key, entry)
