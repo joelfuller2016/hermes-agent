@@ -5,6 +5,7 @@ instead of default browser tools
 """
 
 import contextlib
+import hashlib
 import importlib
 import json
 import logging
@@ -17,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from hermes_constants import get_hermes_home
+from hermes_constants import get_hermes_home, get_process_hermes_home, hermes_home_key
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -424,10 +425,26 @@ def _resolve_local_engine_cdp(env: dict, task_id: Optional[str], session_name: s
             _set_cdp_env(env, cdp)
             env[_PRIVATE_BROWSER_SENTINEL] = "1"
             env[_ONDEMAND_USE_SENTINEL] = cache_key
+            env.update(_ondemand_harness_env(cache_key, session_name))
             return None
         except Exception as exc:
             return "Isolated Windows Chrome browser startup failed: " + str(exc)
     return _resolve_managed_chromium_cdp(env, task_id, session_name)
+
+
+def _ondemand_harness_env(cache_key: str, session_name: str) -> Dict[str, str]:
+    """BU_NAME and BH_RUNTIME_DIR for the harness daemon that drives an on-demand Chrome, from the browser's
+    own identity (the Hermes profile plus the cache key). Otherwise a daemon another profile started for the
+    same name, in the same runtime dir, answers this profile's call for another Chrome ("browser-mismatch").
+    The process's default profile keeps today's BU_NAME (the session name, or none) and runtime dir."""
+    home_key = hermes_home_key()
+    if home_key == hermes_home_key(get_process_hermes_home()):
+        return {}
+    digest = hashlib.sha256(f"{home_key}\0{cache_key}".encode("utf-8")).hexdigest()[:12]
+    return {
+        "BU_NAME": f"{(session_name or 'task')[:51]}-{digest}",  # stays within the harness's [A-Za-z0-9_-]{1,64}
+        "BH_RUNTIME_DIR": str(Path(get_hermes_home()) / "cache" / "browser-use" / "runtime"),
+    }
 
 
 def _end_ondemand_use(cache_key: Optional[str], env: dict) -> None:

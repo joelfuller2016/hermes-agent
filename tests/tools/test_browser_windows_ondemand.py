@@ -6,6 +6,7 @@ process scan finds nothing.
 
 import http.server
 import json
+import re
 import subprocess
 import threading
 import time
@@ -540,3 +541,65 @@ def test_browser_exec_holds_its_ondemand_browser_until_the_cli_is_done(browsers,
     assert browsers.events == [("attach", "task-1"), ("stop", "task-1")]
     assert ondemand.SESSIONS == {}
     assert browsers.folders() == []
+
+
+def test_harness_daemon_identity_follows_the_session_identity(monkeypatch, tmp_path):
+    import tools.browser_use_cli as bu_cli
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "default"))
+    assert bu_cli._ondemand_harness_env("bu-named-research", "research") == {}  # today's names
+
+    harness = {}
+    for profile in ("alpha", "beta"):
+        token = set_hermes_home_override(tmp_path / profile)
+        try:
+            harness[profile] = bu_cli._ondemand_harness_env("bu-named-research", "research")
+            assert bu_cli._ondemand_harness_env("bu-named-research", "research") == harness[profile]
+        finally:
+            reset_hermes_home_override(token)
+
+    assert harness["alpha"]["BU_NAME"] != harness["beta"]["BU_NAME"]
+    assert harness["alpha"]["BH_RUNTIME_DIR"] != harness["beta"]["BH_RUNTIME_DIR"]
+    for env in harness.values():
+        assert re.fullmatch(r"research-[0-9a-f]{12}", env["BU_NAME"])  # a valid harness BU_NAME
+
+
+@pytest.mark.windows_only
+def test_browser_exec_gives_each_profile_its_own_harness_daemon(browsers, monkeypatch, tmp_path):
+    import tools.browser_use_cli as bu_cli
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    for home in ("default", "alpha", "beta"):
+        (tmp_path / home).mkdir()
+        (tmp_path / home / "config.yaml").write_text("browser:\n  windows_ondemand_cdp: true\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "default"))
+    monkeypatch.setattr(bt_cloud, "_get_cloud_provider", lambda: None)
+    monkeypatch.setattr(bt_cdp, "_resolve_cdp_override", _ws)  # no /json/version fetch
+    monkeypatch.setattr(bu_cli, "_find_cli", lambda: ["browser-use"])
+    calls = []
+
+    def cli(cmd, _code, env, _timeout):
+        calls.append({key: env.get(key) for key in ("BU_NAME", "BH_RUNTIME_DIR", "BU_CDP_URL")})
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(bu_cli, "_run_cli_killing_process_group", cli)
+
+    def two_calls(profile):
+        token = None if profile == "default" else set_hermes_home_override(tmp_path / profile)
+        try:
+            for _ in range(2):
+                bu_cli.browser_exec("print(1)", session="research", task_id=f"task-{profile}")
+        finally:
+            if token is not None:
+                reset_hermes_home_override(token)
+        first, second = calls[-2:]
+        assert first == second  # repeated calls reuse this profile's daemon and browser
+        return first
+
+    default, alpha, beta = (two_calls(profile) for profile in ("default", "alpha", "beta"))
+
+    assert (default["BU_NAME"], default["BH_RUNTIME_DIR"]) == ("research", None)
+    assert alpha["BU_NAME"] != beta["BU_NAME"]
+    assert alpha["BH_RUNTIME_DIR"] != beta["BH_RUNTIME_DIR"]
+    assert len({default["BU_CDP_URL"], alpha["BU_CDP_URL"], beta["BU_CDP_URL"]}) == 3
