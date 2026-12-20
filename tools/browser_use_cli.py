@@ -31,6 +31,9 @@ _SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 # Set on the env dict by the CDP resolvers when the resolved browser is EXCLUSIVE to this named session
 # (per-name provider / named BU cloud / Lightpanda). Popped before the subprocess launches — never exported.
 _PRIVATE_BROWSER_SENTINEL = "_HERMES_BU_PRIVATE_BROWSER"
+# Set to the cache key when the browser is an on-demand Windows Chrome: browser_exec holds that use until its
+# CLI call is done, so the idle reaper skips it. Popped right after routing — never exported.
+_ONDEMAND_USE_SENTINEL = "_HERMES_BU_ONDEMAND_USE"
 
 # Prepended to the model's code for named sessions on SHARED browsers (a /browser connect CDP override): the
 # harness daemon attaches to the first existing page at startup, so two fresh named daemons can land on the
@@ -415,13 +418,26 @@ def _resolve_local_engine_cdp(env: dict, task_id: Optional[str], session_name: s
         # when a browser task needs one; a built-in idle reaper closes it.
         try:
             from tools.browser_windows_ondemand import get_cdp_url
-            cdp = get_cdp_url(_backend_cache_key(task_id, session_name))
+            cache_key = _backend_cache_key(task_id, session_name)
+            cdp = get_cdp_url(cache_key)
             _set_cdp_env(env, cdp)
             env[_PRIVATE_BROWSER_SENTINEL] = "1"
+            env[_ONDEMAND_USE_SENTINEL] = cache_key
             return None
         except Exception as exc:
             return "Isolated Windows Chrome browser startup failed: " + str(exc)
     return _resolve_managed_chromium_cdp(env, task_id, session_name)
+
+
+def _end_ondemand_use(cache_key: Optional[str], env: dict) -> None:
+    """Release the on-demand Windows Chrome use a browser_exec call took (no-op otherwise)."""
+    if cache_key is None:
+        return
+    try:
+        from tools.browser_windows_ondemand import release
+        release(cache_key, env.get("BU_CDP_URL", ""))
+    except Exception as e:
+        logger.debug("On-demand Chrome release failed: %s", e)
 
 
 def _resolve_backend_cdp(env: dict, task_id: Optional[str], session_name: str = "") -> Optional[str]:
@@ -621,7 +637,9 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
                               "dashes, or underscores (e.g. 'r7k2').")
         env["BU_NAME"] = session
     route_err = _route_backend(env, session, task_id, bool(local))
+    ondemand_key = env.pop(_ONDEMAND_USE_SENTINEL, None)  # always pop: never exported to the CLI
     if route_err:
+        _end_ondemand_use(ondemand_key, env)
         return tool_error(route_err)
     _attach_vault_supervisor(env, task_id)
 
@@ -650,6 +668,8 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
                           "append to workspace files — anything already written to the workspace is preserved.")
     except OSError as e:
         return tool_error(f"Failed to launch browser-use CLI: {e}")
+    finally:
+        _end_ondemand_use(ondemand_key, env)  # the idle timeout starts once the CLI is done
 
     result = {"success": proc.returncode == 0, "exit_code": proc.returncode, "output": proc.stdout}
     if workspace:
