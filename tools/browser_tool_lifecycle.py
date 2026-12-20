@@ -70,9 +70,16 @@ def _stop_all_lightpanda() -> None:
 
 def _close_ondemand_chrome(task_id: Optional[str] = None) -> None:
     """browser_exec's on-demand Windows Chrome is tracked outside ``_active_sessions``: close the
-    task's browser, or every one for ``None``, unless a call still uses it."""
+    task's browser, or every one for ``None``, unless a call still uses it. The default task also
+    owns the session a browser_exec without a task id opens (``_backend_cache_key(None)``)."""
     from tools.browser_windows_ondemand import close_sessions
+    if task_id is None:
+        close_sessions(None)
+        return
     close_sessions(task_id)
+    if task_id == "default":
+        from tools.browser_use_cli import _backend_cache_key
+        close_sessions(_backend_cache_key(None))
 
 
 def _emergency_cleanup_all_sessions():

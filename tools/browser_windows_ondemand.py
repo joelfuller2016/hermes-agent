@@ -16,14 +16,16 @@ import time
 from urllib.parse import urlsplit
 import urllib.request
 
+from hermes_constants import hermes_home_key
+
 LOG = logging.getLogger(__name__)
 # Guards SESSIONS only: Chrome is never launched or polled while it is held.
 LOCK = threading.RLock()
-# Backend cache key -> {"done": Event set once the start finished, "url": CDP
-# endpoint once ready, "profile": user-data-dir, "error": a failed start's
-# exception, "uses": calls still using the browser, "supervisors": task ids of
-# the CDP supervisors attached to it, "last_use": monotonic time}. An entry
-# without "url" is still starting.
+# (hermes_home_key(), backend cache key) -> {"done": Event set once the start
+# finished, "url": CDP endpoint once ready, "profile": user-data-dir, "error": a
+# failed start's exception, "uses": calls still using the browser,
+# "supervisors": task ids of the CDP supervisors attached to it, "last_use":
+# monotonic time}. An entry without "url" is still starting.
 SESSIONS = {}
 REAPER_STARTED = False
 START_TIMEOUT_SEC = 13.0
@@ -52,16 +54,18 @@ def _binary():
 def _owner(profile):
     """Find Chrome's browser process for our own ephemeral user-data-dir.
 
-    Its renderer, GPU, utility and crashpad children carry the same
-    --user-data-dir but also a --type= argument; the browser process has none.
+    Names are read first and command lines only for chrome.exe: much cheaper,
+    and other processes' access errors never come up. Its renderer, GPU,
+    utility and crashpad children carry the same --user-data-dir but also a
+    --type= argument; the browser process has none.
     """
     import psutil
     target = str(profile).replace("/", "\\").casefold()
-    for p in psutil.process_iter(["name", "cmdline"]):
+    for p in psutil.process_iter(["name"]):
         try:
             if (p.info.get("name") or "").casefold() != "chrome.exe":
                 continue
-            args = [arg.strip('"').replace("/", "\\").casefold() for arg in p.info.get("cmdline") or []]
+            args = [arg.strip('"').replace("/", "\\").casefold() for arg in p.cmdline() or []]
             if any(arg.startswith("--type=") for arg in args):
                 continue
             if any(arg.startswith("--user-data-dir=") and arg.split("=", 1)[1].strip('"') == target
@@ -72,9 +76,13 @@ def _owner(profile):
     return None
 
 
+# The endpoint is always our own 127.0.0.1 port: never send the probe through an HTTP proxy.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _responds(url, timeout=PROBE_SEC):
     try:
-        with urllib.request.urlopen(url.rstrip("/") + "/json/version", timeout=timeout) as r:
+        with _DIRECT.open(url.rstrip("/") + "/json/version", timeout=timeout) as r:
             return r.status == 200 and bool(json.load(r).get("webSocketDebuggerUrl"))
     except (OSError, ValueError, TimeoutError):
         return False
@@ -165,12 +173,19 @@ def _reap():
             LOG.debug("Isolated Chrome idle sweep failed", exc_info=True)
 
 
+def _session_key(task_key):
+    """Session identity: the owning Hermes profile plus the backend cache key as
+    given, so distinct ids stay distinct and profiles never share a browser."""
+    return (hermes_home_key(), task_key or "default")
+
+
 def close_sessions(task_key=None):
-    """Close the on-demand Chrome for ``task_key``, or every one when it is None,
-    unless a call still uses it. Called by browser_tool's cleanup_browser() and
-    cleanup_all_browsers(); per-turn cleanup already skips those in headed mode."""
+    """Close this profile's on-demand Chrome for ``task_key``, or every one (all
+    profiles) when it is None, unless a call still uses it. Called by browser_tool's
+    cleanup_browser() and cleanup_all_browsers(); per-turn cleanup already skips
+    those in headed mode."""
     with LOCK:
-        keys = list(SESSIONS) if task_key is None else [task_key]
+        keys = list(SESSIONS) if task_key is None else [_session_key(task_key)]
         closing = [(k, SESSIONS.pop(k)) for k in keys
                    if k in SESSIONS and SESSIONS[k]["url"] and not SESSIONS[k]["uses"]]
     for name, entry in closing:
@@ -289,7 +304,7 @@ def _start(key, entry, supervisor_task):
             _discard(folder, process)
         raise
     entry["done"].set()
-    LOG.info("On-demand isolated Hermes Chrome ready for task %s", key)
+    LOG.info("On-demand isolated Hermes Chrome ready for task %s", key[1])
     return candidate
 
 
@@ -300,9 +315,11 @@ def get_cdp_url(task_key: str, supervisor_task: str | None = None) -> str:
     callers for other tasks never wait on it. Each returned endpoint counts as
     one use until release(task_key, url), and no cleanup closes a browser in
     use. ``supervisor_task`` is the task id of the CDP supervisor the caller
-    attaches to this browser; closing the browser stops it first.
+    attaches to this browser; closing the browser stops it first. Sessions
+    belong to the calling Hermes profile: a named session is reused only there.
     """
-    key = task_key or "default"  # the backend cache key as given: distinct ids stay distinct
+    key = _session_key(task_key)
+    name = key[1]
     while True:
         with LOCK:
             entry = SESSIONS.get(key)
@@ -315,7 +332,7 @@ def get_cdp_url(task_key: str, supervisor_task: str | None = None) -> str:
             entry["done"].wait()
             if entry["error"] is not None:
                 raise RuntimeError(
-                    f"Isolated Chrome start for task {key} failed: {entry['error']}"
+                    f"Isolated Chrome start for task {name} failed: {entry['error']}"
                 ) from entry["error"]
             continue
         if not _responds(entry["url"]):
@@ -335,7 +352,7 @@ def get_cdp_url(task_key: str, supervisor_task: str | None = None) -> str:
                 if not _registered(key, entry):
                     continue
                 raise RuntimeError(
-                    f"Isolated Chrome for task {key} is in use by another call and did not "
+                    f"Isolated Chrome for task {name} is in use by another call and did not "
                     f"answer within {START_TIMEOUT_SEC:g} seconds; try again"
                 )
         with LOCK:
@@ -348,7 +365,7 @@ def get_cdp_url(task_key: str, supervisor_task: str | None = None) -> str:
 def release(task_key: str, url: str) -> None:
     """End one use of the endpoint get_cdp_url returned; idle time starts now."""
     with LOCK:
-        entry = SESSIONS.get(task_key or "default")
+        entry = SESSIONS.get(_session_key(task_key))
         if entry is not None and entry["url"] == url and entry["uses"] > 0:
             entry["uses"] -= 1
             entry["last_use"] = time.monotonic()

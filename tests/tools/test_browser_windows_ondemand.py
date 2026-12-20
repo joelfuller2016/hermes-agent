@@ -4,6 +4,8 @@ No real Chrome runs: Popen is faked, the CDP probe asks the fake, and the
 process scan finds nothing.
 """
 
+import http.server
+import json
 import subprocess
 import threading
 import time
@@ -96,6 +98,11 @@ class _FakeRegistry:
 def _ws(url):
     """The resolved WebSocket form a supervisor holds for an http:// endpoint."""
     return url.replace("http://", "ws://") + "/devtools/browser/test"
+
+
+def _open_sessions():
+    """Backend cache keys of the sessions still tracked, in order."""
+    return [name for _home, name in ondemand.SESSIONS]
 
 
 @pytest.fixture
@@ -204,8 +211,8 @@ def test_idle_reaper_and_shutdown_handle_a_start_in_progress(browsers):
         for _name, entry in reaped:
             ondemand._close(entry)
 
-        assert [name for name, _entry in reaped] == ["ready-task"]
-        assert "starting-task" in ondemand.SESSIONS
+        assert [name for (_home, name), _entry in reaped] == ["ready-task"]
+        assert _open_sessions() == ["starting-task"]
 
         ondemand._shutdown()  # atexit
 
@@ -229,7 +236,7 @@ def test_reaper_skips_a_browser_in_use_until_it_is_released(browsers):
     for _name, entry in reaped:
         ondemand._close(entry)
 
-    assert [name for name, _entry in reaped] == ["task"]
+    assert [name for (_home, name), _entry in reaped] == ["task"]
     assert browsers.folders() == []
 
 
@@ -245,7 +252,8 @@ def test_failed_probe_never_closes_a_browser_another_call_is_using(browsers, mon
     with pytest.raises(RuntimeError, match="in use by another call"):
         ondemand.get_cdp_url("task")
 
-    assert ondemand.SESSIONS["task"]["url"] == url
+    monkeypatch.setattr(ondemand, "_responds", lambda _url, timeout=None: True)  # answers again
+    assert ondemand.get_cdp_url("task") == url  # still the same browser
     assert len(browsers.launched) == 1
     assert len(browsers.folders()) == 1  # never closed
 
@@ -258,8 +266,45 @@ def test_cleanup_browser_closes_the_tasks_ondemand_chrome_unless_in_use(browsers
     for task_id in ("task-1", "task-3"):
         cleanup_browser(task_id)
 
-    assert sorted(ondemand.SESSIONS) == ["task-2", "task-3"]
+    assert sorted(_open_sessions()) == ["task-2", "task-3"]
     assert len(browsers.folders()) == 2
+
+
+def test_cleanup_of_the_default_task_closes_the_taskless_browser_exec_session(browsers):
+    from tools.browser_use_cli import _backend_cache_key
+
+    key = _backend_cache_key(None)  # the session a browser_exec without a task id opens
+    ondemand.release(key, ondemand.get_cdp_url(key))
+
+    cleanup_browser(None)
+
+    assert _open_sessions() == []
+    assert browsers.folders() == []
+
+
+def test_profiles_get_their_own_browser_for_the_same_named_session(browsers, tmp_path):
+    from hermes_constants import hermes_home_key, reset_hermes_home_override, set_hermes_home_override
+
+    urls = {}
+    for profile in ("alpha", "beta"):
+        token = set_hermes_home_override(tmp_path / profile)
+        try:
+            urls[profile] = ondemand.get_cdp_url("bu-named-research")
+            assert ondemand.get_cdp_url("bu-named-research") == urls[profile]  # reused within the profile
+            for _ in range(2):
+                ondemand.release("bu-named-research", urls[profile])
+        finally:
+            reset_hermes_home_override(token)
+
+    assert urls["alpha"] != urls["beta"]
+    assert len(browsers.launched) == 2
+
+    token = set_hermes_home_override(tmp_path / "beta")
+    try:
+        ondemand.close_sessions("bu-named-research")  # beta's cleanup leaves alpha's browser
+    finally:
+        reset_hermes_home_override(token)
+    assert [home for home, _name in ondemand.SESSIONS] == [hermes_home_key(tmp_path / "alpha")]
 
 
 def test_cleanup_all_browsers_closes_every_ondemand_chrome_not_in_use(browsers):
@@ -268,7 +313,7 @@ def test_cleanup_all_browsers_closes_every_ondemand_chrome_not_in_use(browsers):
 
     cleanup_all_browsers()
 
-    assert list(ondemand.SESSIONS) == ["busy-task"]
+    assert _open_sessions() == ["busy-task"]
     assert len(browsers.folders()) == 1
 
 
@@ -351,24 +396,61 @@ def test_start_timeout_counts_the_probes_too(browsers, monkeypatch):
     assert time.monotonic() - started < 2.5
 
 
-def test_owner_is_the_browser_process_not_one_of_its_children(monkeypatch, tmp_path):
+class _Process:
+    """psutil.Process stand-in; only a chrome.exe command line may be read."""
+
+    def __init__(self, name, *args):
+        self.info = {"name": name}
+        self._cmdline = [name, *args]
+
+    def cmdline(self):
+        assert self.info["name"] == "chrome.exe", "read a non-Chrome command line"
+        return self._cmdline
+
+
+def test_owner_is_the_browser_process_and_only_chrome_command_lines_are_read(monkeypatch, tmp_path):
     profile = tmp_path / "hermes-browser-ondemand-x" / "profile"
     data_dir = f"--user-data-dir={profile}"
-
-    def chrome(*args):
-        return SimpleNamespace(info={"name": "chrome.exe", "cmdline": ["chrome.exe", *args]})
-
-    browser = chrome("--headless=new", data_dir, "about:blank")
+    browser = _Process("chrome.exe", "--headless=new", data_dir, "about:blank")
     processes = [
-        chrome("--type=utility", "--utility-sub-type=network.mojom.NetworkService", data_dir),
-        chrome("--type=crashpad-handler", data_dir),
-        chrome("--type=renderer", data_dir),
-        chrome(f"--user-data-dir={tmp_path / 'other' / 'profile'}"),
+        _Process("lsass.exe"),
+        _Process("chrome.exe", "--type=utility", "--utility-sub-type=network.mojom.NetworkService", data_dir),
+        _Process("chrome.exe", "--type=crashpad-handler", data_dir),
+        _Process("chrome.exe", "--type=renderer", data_dir),
+        _Process("chrome.exe", f"--user-data-dir={tmp_path / 'other' / 'profile'}"),
         browser,
     ]
-    monkeypatch.setattr(psutil, "process_iter", lambda _attrs=None: iter(processes))
+    asked = []
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs=None: asked.append(attrs) or iter(processes))
 
     assert ondemand._owner(profile) is browser
+    assert "cmdline" not in (asked[0] or [])
+
+
+def test_cdp_probe_goes_direct_even_with_a_proxy_configured(monkeypatch):
+    class Version(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({"webSocketDebuggerUrl": "ws://127.0.0.1/devtools/browser/test"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Version)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    for name in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")  # nothing listens there
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    try:
+        assert ondemand._responds(f"http://127.0.0.1:{server.server_address[1]}")
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_missing_chrome_creates_no_temp_folder(browsers, monkeypatch, tmp_path):
